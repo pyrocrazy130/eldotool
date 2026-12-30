@@ -15,12 +15,21 @@ DMX:   Chunked 0x13 frames, same path as FluxTool dmx.send.
        the driver falls back to its fail mode.
 
 Usage:
+    python3 eldotool2.py --help
     python3 eldotool2.py                    # Read all parameters
     python3 eldotool2.py --read             # Read only (safe, no writes)
-    python3 eldotool2.py --write PID VALUE  # Write a parameter
+    python3 eldotool2.py --write dmx_start_address 37
+    python3 eldotool2.py --save-profile "Sunco 4in"
+    python3 eldotool2.py --batch --start 37 --count 6 --profile "Sunco 4in"
+    python3 eldotool2.py --batch --start 37 --count 6 --profile "Sunco 4in" --dry-run
     python3 eldotool2.py --dmx 1=128,2=64 --seconds 4
     python3 eldotool2.py --interactive      # Interactive menu
     python3 eldotool2.py --debug            # Verbose packet logging
+
+Start-address writes are read-modify-write on packed registers 0x0001 and
+0x0002. They keep fail mode and network resolution, then read back. A write
+is refused if RDM discovery fails. Addresses are 1-255 in these registers
+(1-512 DMX range is still checked against the live footprint).
 """
 import ctypes
 import ctypes.util
@@ -28,6 +37,11 @@ import struct
 import sys
 import time
 import os
+import argparse
+import csv
+import json
+import re
+from pathlib import Path
 
 # ─── Rich dark theme ──────────────────────────────────────────────────
 try:
@@ -73,6 +87,95 @@ BULK_SIZE = 64
 TIMEOUT_MS = 2000
 DRIVER_UID = bytes.fromhex('646f00136d74')
 TOOLBOX_UID = bytes.fromhex('646f00000042')
+
+PROGRAM_LOG = os.path.expanduser("~/eldotool-reads/program_log.csv")
+PROGRAM_LOG_FIELDS = (
+    "timestamp", "uid", "old_start", "new_start", "footprint", "resolution",
+    "verify", "profile", "mismatches",
+)
+RESOLUTION_MAP = {0x30: "8-bit", 0x20: "16-bit"}
+# Confirmed layout stores the start address in one byte (0x0002 lo, 0x0001 hi).
+MAX_STORED_START = 255
+
+
+def format_uid(uid):
+    if not uid:
+        return ""
+    return f"{uid[:2].hex()}:{uid[2:].hex()}"
+
+
+def resolution_label(vhi):
+    return RESOLUTION_MAP.get(vhi, f"0x{vhi:02x}")
+
+
+def device_info_fields(identity):
+    """Return (footprint, rdm_start) from DEVICE_INFO, or (None, None)."""
+    d = identity.get("DEVICE_INFO") if identity else None
+    if not d or len(d) < 16:
+        return None, None
+    footprint = (d[10] << 8) | d[11]
+    start = (d[14] << 8) | d[15]
+    return footprint, start
+
+
+def validate_start_address(start, footprint=None):
+    """Return an error string, or None if the address may be programmed."""
+    if type(start) is not int:
+        return "Start address must be an integer"
+    if start < 1 or start > 512:
+        return f"Start address must be 1-512, got {start}"
+    if start > MAX_STORED_START:
+        return (
+            f"Start address {start} is above 255. The 0xD0 start-address "
+            "registers only store one byte (confirmed 1-255). Refusing."
+        )
+    if footprint is not None:
+        if footprint < 1:
+            return f"Invalid DMX footprint {footprint}"
+        last = start + footprint - 1
+        if last > 512:
+            return (
+                f"Start {start} with footprint {footprint} occupies channels "
+                f"{start}-{last}, which exceeds 512"
+            )
+    return None
+
+
+def append_program_log(uid, old_start, new_start, footprint, resolution, verify,
+                       profile="", mismatches=""):
+    path = PROGRAM_LOG
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    new_file = (not os.path.exists(path)) or os.path.getsize(path) == 0
+    fieldnames = list(PROGRAM_LOG_FIELDS)
+    if not new_file:
+        with open(path, "r", newline="") as f:
+            header = next(csv.reader(f), [])
+        if header:
+            # Keep existing columns and append any new ones on future rows
+            # by rewriting only if this is already the current schema; otherwise
+            # write the new schema's extra keys when present in the header, and
+            # fall back to the union starting with the file's header.
+            fieldnames = list(header)
+            for name in PROGRAM_LOG_FIELDS:
+                if name not in fieldnames:
+                    fieldnames.append(name)
+    with open(path, "a", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=fieldnames, extrasaction="ignore")
+        if new_file:
+            writer.writeheader()
+        writer.writerow({
+            "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
+            "uid": format_uid(uid) if isinstance(uid, (bytes, bytearray)) else str(uid or ""),
+            "old_start": "" if old_start is None else old_start,
+            "new_start": "" if new_start is None else new_start,
+            "footprint": "" if footprint is None else footprint,
+            "resolution": "" if resolution is None else resolution,
+            "verify": verify,
+            "profile": profile or "",
+            "mismatches": mismatches or "",
+        })
+    return path
+
 
 
 # ─── Parameter map (from d0-frame.md + FluxTool analysis) ─────────────
@@ -357,15 +460,21 @@ def find_set_response(responses, expected_pid=None):
 
 
 def decode_discovery(pkt):
+    """Decode an RDM DISC_UNIQUE_BRANCH reply: preamble 0xFE, 0xAA separator,
+    12 encoded UID bytes (a&b pairs), 4 encoded checksum bytes. Any manufacturer
+    ID is accepted (e.g. Acuity-branded drivers report 026f)."""
     if not pkt:
         return None
-    for i in range(0, len(pkt) - 16):
-        chunk = pkt[i:i + 16]
-        if chunk[0] not in (0xEE, 0xFE, 0xEF):
+    pkt = bytes(pkt)
+    for i in range(len(pkt) - 16):
+        if pkt[i] != 0xAA or (i > 0 and pkt[i - 1] not in (0xFE, 0xAA)):
             continue
-        decoded = bytes(chunk[j] & chunk[j + 1] for j in range(0, 16, 2))
-        uid, csum = decoded[:6], decoded[6:8]
-        if uid[:2] != bytes.fromhex('646f'):
+        enc = pkt[i + 1:i + 17]
+        if len(enc) < 16:
+            continue
+        uid = bytes(enc[j] & enc[j + 1] for j in range(0, 12, 2))
+        csum = bytes(enc[j] & enc[j + 1] for j in range(12, 16, 2))
+        if (sum(enc[:12]) & 0xFFFF) != int.from_bytes(csum, 'big'):
             continue
         return uid, csum
     return None
@@ -421,16 +530,29 @@ def d0_write(handle, addr, val_lo, val_hi=0, debug=False):
 
 
 # ─── High-level parameter operations ────────────────────────────────
-def discover_driver(handle, debug=False):
-    """Run RDM discovery, return driver UID."""
-    rdm_send(handle, DUB1, bytes(4), polls=1, debug=debug)
-    polls = rdm_send(handle, DUB2, bytes.fromhex('0fa00400'), polls=3, debug=debug)
-    for pkt in polls:
-        found = decode_discovery(pkt)
-        if found:
-            uid, csum = found
-            return uid
-    return DRIVER_UID  # fallback
+def discover_driver(handle, debug=False, fallback=True):
+    """Run RDM discovery and return the driver UID, or None.
+
+    If discovery fails and fallback is True, return the original bench UID.
+    That is only a last resort for reads. Writes must pass fallback=False.
+    """
+    for _attempt in range(3):
+        rdm_send(handle, DUB1, bytes(4), polls=1, debug=debug)
+        polls = rdm_send(handle, DUB2, bytes.fromhex('0fa00400'), polls=3, debug=debug)
+        pkts = [bytes(p) for p in polls if p]
+        candidates = list(pkts)
+        # A reply can be split across two USB reports; join them without the
+        # second report's 4-byte header.
+        for a, b in zip(pkts, pkts[1:]):
+            candidates.append(a + b[4:])
+        for pkt in candidates:
+            found = decode_discovery(pkt)
+            if found:
+                uid, csum = found
+                return uid
+    if fallback:
+        return DRIVER_UID
+    return None
 
 
 def read_identity(handle, uid, debug=False):
@@ -459,7 +581,17 @@ def read_identity(handle, uid, debug=False):
 def read_all_params(handle, debug=False):
     """Read all parameters: identity + 0xD0 extended registers."""
     # Discovery
-    uid = discover_driver(handle, debug)
+    uid = discover_driver(handle, debug, fallback=False)
+    if uid is None:
+        uid = DRIVER_UID
+        msg = (
+            f"RDM discovery failed. Identity reads will use the stored bench "
+            f"UID {format_uid(uid)}. Do not write."
+        )
+        if console:
+            console.print(f"[warn]{msg}[/warn]")
+        else:
+            print(msg)
 
     # Identity
     identity = read_identity(handle, uid, debug)
@@ -483,19 +615,807 @@ def read_all_params(handle, debug=False):
     }
 
 
+def write_start_address(handle, new_start, debug=False, dry_run=False, uid=None, log=True):
+    """Read-modify-write the DMX start address without clobbering packed fields.
+
+    0x0002 lo = start, 0x0002 hi = network resolution (0x30=8-bit, 0x20=16-bit).
+    0x0001 hi = start mirror, 0x0001 lo = fail mode.
+    Writes are refused if RDM discovery fails.
+    """
+    result = {
+        "ok": False,
+        "dry_run": dry_run,
+        "uid": uid,
+        "old_start": None,
+        "new_start": new_start,
+        "footprint": None,
+        "resolution": None,
+        "fail_mode": None,
+        "rdm_start_before": None,
+        "rdm_start_after": None,
+        "verify": "fail",
+        "error": None,
+        "log_path": None,
+    }
+
+    if uid is None:
+        uid = discover_driver(handle, debug=debug, fallback=False)
+        result["uid"] = uid
+        if uid is None:
+            result["error"] = "RDM discovery failed. Refusing to write."
+            return result
+
+    identity = read_identity(handle, uid, debug=debug)
+    footprint, rdm_start = device_info_fields(identity)
+    result["footprint"] = footprint
+    result["rdm_start_before"] = rdm_start
+
+    err = validate_start_address(new_start, footprint)
+    if err:
+        result["error"] = err
+        return result
+
+    reg1 = d0_read(handle, 0x0001, debug=debug)
+    reg2 = d0_read(handle, 0x0002, debug=debug)
+    if reg1 is None or reg2 is None:
+        result["error"] = (
+            "Failed to read packed start-address registers 0x0001/0x0002. "
+            "Refusing to write."
+        )
+        return result
+
+    fail_lo, start_hi = reg1
+    start_lo, res_hi = reg2
+    result["old_start"] = start_lo
+    result["fail_mode"] = fail_lo
+    result["resolution"] = resolution_label(res_hi)
+    if start_lo != start_hi:
+        note = (
+            f"Start-address copies disagree: 0x0002 lo={start_lo}, "
+            f"0x0001 hi={start_hi}. Using 0x0002 lo as the current start."
+        )
+        if console:
+            console.print(f"[warn]{note}[/warn]")
+        else:
+            print(note)
+
+    def _log(verify):
+        if log:
+            result["log_path"] = append_program_log(
+                uid, start_lo, new_start, result["footprint"],
+                result["resolution"], verify,
+            )
+
+    if dry_run:
+        result["ok"] = True
+        result["verify"] = "dry-run"
+        _log("dry-run")
+        return result
+
+    ok2 = d0_write(handle, 0x0002, new_start & 0xFF, res_hi, debug=debug)
+    ok1 = d0_write(handle, 0x0001, fail_lo, new_start & 0xFF, debug=debug)
+    if not (ok1 and ok2):
+        result["error"] = (
+            f"Write ACK missing (0x0002={'ok' if ok2 else 'no ACK'}, "
+            f"0x0001={'ok' if ok1 else 'no ACK'})"
+        )
+        result["verify"] = "fail"
+        _log("fail")
+        return result
+
+    rb1 = d0_read(handle, 0x0001, debug=debug)
+    rb2 = d0_read(handle, 0x0002, debug=debug)
+    identity2 = read_identity(handle, uid, debug=debug)
+    footprint2, rdm_after = device_info_fields(identity2)
+    if footprint2 is not None:
+        result["footprint"] = footprint2
+    result["rdm_start_after"] = rdm_after
+
+    expected1 = (fail_lo, new_start & 0xFF)
+    expected2 = (new_start & 0xFF, res_hi)
+    regs_ok = rb1 == expected1 and rb2 == expected2
+    if not regs_ok:
+        result["verify"] = "fail"
+        result["error"] = (
+            f"Read-back mismatch: 0x0001={rb1} expected {expected1}, "
+            f"0x0002={rb2} expected {expected2}"
+        )
+        _log("fail")
+        return result
+
+    if rdm_after is None:
+        result["ok"] = True
+        result["verify"] = "pass (RDM not read; power cycle may be needed)"
+    elif rdm_after == new_start:
+        result["ok"] = True
+        result["verify"] = "pass"
+    else:
+        result["ok"] = True
+        result["verify"] = "pass (RDM pending power cycle)"
+    _log(result["verify"])
+    return result
+
+
 def write_param(handle, param_name, value, debug=False):
-    """Write a parameter via 0xD0. Returns True if ACK received."""
+    """Write a parameter via 0xD0. Returns True if ACK received.
+
+    Packed fields keep the other byte in the same register. Start address
+    also updates the 0x0001 mirror.
+    """
+    if param_name == "dmx_start_address":
+        if isinstance(value, tuple) and len(value) == 2:
+            value = value[0]
+        if not isinstance(value, int):
+            return False
+        return write_start_address(handle, value, debug=debug)["ok"]
+
     for name, addr, desc, val_map in PARAM_MAP:
-        if name == param_name:
-            if isinstance(value, int):
-                val_lo = value & 0xFF
-                val_hi = (value >> 8) & 0xFF
-            elif isinstance(value, tuple) and len(value) == 2:
-                val_lo, val_hi = value
-            else:
+        if name != param_name:
+            continue
+        if isinstance(value, int):
+            val_lo = value & 0xFF
+            val_hi = (value >> 8) & 0xFF
+        elif isinstance(value, tuple) and len(value) == 2:
+            val_lo, val_hi = value
+        else:
+            return False
+        if name == "fail_mode":
+            cur = d0_read(handle, addr, debug=debug)
+            if cur is None:
                 return False
-            return d0_write(handle, addr, val_lo, val_hi, debug)
+            val_lo = value & 0xFF if isinstance(value, int) else val_lo
+            val_hi = cur[1]
+        elif name == "network_resolution":
+            cur = d0_read(handle, addr, debug=debug)
+            if cur is None:
+                return False
+            val_lo = cur[0]
+            if isinstance(value, int) and value <= 0xFF:
+                val_hi = value
+        return d0_write(handle, addr, val_lo, val_hi, debug)
     return False
+
+
+
+# ─── Driver profiles ─────────────────────────────────────────────────
+# Clone known config registers onto new fixtures. Start-address bytes are
+# never copied. Uncertain companion bytes are preserved on the target.
+
+PROFILE_DIR = os.path.expanduser("~/eldotool-reads/profiles")
+PROFILE_FORMAT = "eldotool-profile-v1"
+
+# Parameters cloned from a profile. "lo" / "hi" / "both" is the byte that
+# is confirmed fixture config. The other byte, if any, is preserved unless
+# it is the start-address packing (handled separately).
+PROFILE_CLONE = {
+    "fail_mode": "lo",
+    "interpolation": "lo",
+    "dimming_curve": "lo",
+    "ntc_throttling_temp": "lo",
+    "power_scaling": "lo",
+    "current_cs1": "both",
+    "current_cs2": "both",
+    "current_cs3": "both",
+    "current_cs4": "both",
+    "scene1_out12": "both",
+    "scene1_out34": "both",
+    "scene2_out12": "both",
+    "scene2_out34": "both",
+    "group4_scaling": "lo",
+    "group4_mapping": "lo",
+    "network_resolution": "hi",
+}
+
+# Companion bytes that moved with a known field in FluxTool (d0-frame.md)
+# but whose other byte is not named. We write the mirrored config byte
+# and preserve the unknown one on the target.
+PROFILE_MIRRORS = (
+    {"param": "network_resolution", "addr": 0x0004, "byte": "lo",
+     "reason": "Resolution is stored twice: 0x0002 hi and 0x0004 lo."},
+    {"param": "group4_scaling", "addr": 0x003E, "byte": "hi",
+     "reason": "Group 4 scaling is stored twice: 0x003F lo and 0x003E hi."},
+    {"param": "group4_mapping", "addr": 0x0052, "byte": "hi",
+     "reason": "Group 4 mapping is stored twice: 0x0053 lo and 0x0052 hi."},
+)
+
+# High/unknown bytes we refuse to copy because they were only observed as
+# "stayed the same" on one driver, not confirmed as config.
+PROFILE_PRESERVE = (
+    {"addr": 0x0037, "byte": "hi", "param": "interpolation",
+     "reason": "0x0037 hi stayed 0xFF when interpolation changed; not confirmed as config."},
+    {"addr": 0x004F, "byte": "hi", "param": "dimming_curve",
+     "reason": "0x004F hi stayed 0x37 when the curve changed; not confirmed as config."},
+    {"addr": 0x009D, "byte": "hi", "param": "ntc_throttling_temp",
+     "reason": "0x009D hi stayed 0x19 when NTC changed; not confirmed as config."},
+    {"addr": 0x00A7, "byte": "hi", "param": "power_scaling",
+     "reason": "0x00A7 hi stayed 0x88 when power scaling changed; not confirmed as config."},
+    {"addr": 0x003F, "byte": "hi", "param": "group4_scaling",
+     "reason": "0x003F hi is not the scaling value (that is the lo byte); not named."},
+    {"addr": 0x0053, "byte": "hi", "param": "group4_mapping",
+     "reason": "0x0053 hi is not the mapping value (that is the lo byte); not named."},
+    {"addr": 0x0004, "byte": "hi", "param": "network_resolution",
+     "reason": "0x0004 lo is the resolution mirror; the high byte is unnamed."},
+    {"addr": 0x003E, "byte": "lo", "param": "group4_scaling",
+     "reason": "0x003E hi is the scaling mirror; the low byte is unnamed."},
+    {"addr": 0x0052, "byte": "lo", "param": "group4_mapping",
+     "reason": "0x0052 hi is the mapping mirror; the low byte is unnamed."},
+)
+
+
+def slugify_profile_name(name):
+    slug = re.sub(r"[^a-z0-9]+", "_", name.strip().lower()).strip("_")
+    return slug or "profile"
+
+
+def looks_like_profile_path(spec):
+    if not spec:
+        return False
+    expanded = os.path.expanduser(spec)
+    if os.path.dirname(spec) not in ("", "."):
+        return True
+    if spec.startswith(".") or spec.startswith("~") or os.path.isabs(expanded):
+        return True
+    if spec.lower().endswith(".json") or "/" in spec or "\\" in spec:
+        return True
+    return False
+
+
+def default_profile_path(name, directory=None):
+    directory = directory or PROFILE_DIR
+    return os.path.join(directory, slugify_profile_name(name) + ".json")
+
+
+def resolve_profile_path(spec, for_save=False, directory=None):
+    """Return (path, name_hint). name_hint is the display name when spec is a name."""
+    directory = directory or PROFILE_DIR
+    spec = (spec or "").strip()
+    if not spec:
+        raise ValueError("Profile name or path is empty")
+
+    if looks_like_profile_path(spec):
+        path = os.path.abspath(os.path.expanduser(spec))
+        hint = Path(path).stem.replace("_", " ")
+        return path, hint
+
+    path = default_profile_path(spec, directory)
+    if for_save:
+        return path, spec
+    if os.path.exists(path):
+        return path, spec
+    # Search saved profiles by the "name" field.
+    if os.path.isdir(directory):
+        wanted = spec.strip().lower()
+        for entry in sorted(os.listdir(directory)):
+            if not entry.lower().endswith(".json"):
+                continue
+            candidate = os.path.join(directory, entry)
+            try:
+                with open(candidate, "r") as f:
+                    data = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                continue
+            if str(data.get("name") or "").strip().lower() == wanted:
+                return candidate, spec
+    if not for_save:
+        raise FileNotFoundError(
+            f'No profile named {spec!r} in {directory}. '
+            f"Save one with --save-profile {spec!r}."
+        )
+    return path, spec
+
+
+def _param_meta(name):
+    for n, addr, desc, val_map in PARAM_MAP:
+        if n == name:
+            return addr, desc, val_map
+    return None, None, None
+
+
+def format_cloned_value(name, lo, hi):
+    addr, desc, val_map = _param_meta(name)
+    clone = PROFILE_CLONE.get(name)
+    if name.startswith("current_cs"):
+        raw = (hi << 8) | lo
+        return f"{raw - 0x4000} mA"
+    if name.startswith("scene"):
+        return f"{lo}, {hi}"
+    if name == "ntc_throttling_temp":
+        return f"{lo} °C"
+    if name == "power_scaling":
+        return f"{lo} / 255"
+    if name == "network_resolution":
+        return resolution_label(hi)
+    if name == "group4_mapping":
+        return f"channel {lo + 1}"
+    if name == "dmx_start_address":
+        return str(lo)
+    if name == "fail_mode" and val_map and lo in val_map:
+        return val_map[lo]
+    if clone == "lo" and val_map and lo in val_map:
+        return val_map[lo]
+    if clone == "hi" and val_map and hi in val_map:
+        return val_map[hi]
+    if clone == "hi":
+        return f"0x{hi:02x}"
+    return f"0x{lo:02x}"
+
+
+def build_profile(params, uid=None, identity=None, name=None, mirrors=None):
+    """Build a profile dict from a read_all_params-style params map.
+
+    params: {name: (lo, hi)}
+    mirrors: optional {addr: (lo, hi)} for 0x0004 / 0x003E / 0x0052
+    """
+    footprint, rdm_start = device_info_fields(identity or {})
+    parameters = {}
+    profile_name = name
+    for name, policy in PROFILE_CLONE.items():
+        if name not in params:
+            continue
+        lo, hi = params[name]
+        addr, desc, val_map = _param_meta(name)
+        entry = {
+            "addr": f"0x{addr:04x}",
+            "clone": policy,
+        }
+        if policy in ("lo", "both"):
+            entry["lo"] = lo
+        if policy in ("hi", "both"):
+            entry["hi"] = hi
+        entry["decoded"] = format_cloned_value(name, lo, hi)
+        parameters[name] = entry
+
+    excluded = [
+        {
+            "name": "dmx_start_address",
+            "reason": "Per-fixture DMX start address; set by --batch --start. Never copied.",
+        },
+    ]
+    for uname, info in FLUX_UNMAPPED.items():
+        excluded.append({
+            "name": uname,
+            "reason": "Seen in FluxTool, but the register is not mapped. Not cloned.",
+        })
+    excluded.append({
+        "name": "0x3FD2",
+        "reason": "Read 1400 on the bench driver and did not track current or config changes. Possible device constant; not cloned.",
+    })
+
+    preserved = []
+    for item in PROFILE_PRESERVE:
+        addr = item["addr"]
+        byte = item["byte"]
+        src = None
+        if mirrors and addr in mirrors:
+            src = mirrors[addr][0] if byte == "lo" else mirrors[addr][1]
+        else:
+            for name, paddr, _, _ in PARAM_MAP:
+                if paddr == addr and name in params:
+                    src = params[name][0] if byte == "lo" else params[name][1]
+                    break
+        preserved.append({
+            "addr": f"0x{addr:04x}",
+            "byte": byte,
+            "param": item["param"],
+            "source_value": src,
+            "reason": item["reason"],
+        })
+
+    mirror_info = []
+    for item in PROFILE_MIRRORS:
+        addr = item["addr"]
+        entry = {
+            "param": item["param"],
+            "addr": f"0x{addr:04x}",
+            "byte": item["byte"],
+            "reason": item["reason"],
+        }
+        if mirrors and addr in mirrors:
+            lo, hi = mirrors[addr]
+            entry["source_lo"] = lo
+            entry["source_hi"] = hi
+        mirror_info.append(entry)
+
+    return {
+        "format": PROFILE_FORMAT,
+        "name": profile_name or "",
+        "saved_at": time.strftime("%Y-%m-%d %H:%M:%S"),
+        "source_uid": format_uid(uid) if uid else "",
+        "source_rdm_start": rdm_start,
+        "source_footprint": footprint,
+        "parameters": parameters,
+        "excluded": excluded,
+        "preserved_bytes": preserved,
+        "mirrors": mirror_info,
+    }
+
+
+def load_profile(path):
+    with open(path, "r") as f:
+        data = json.load(f)
+    if not isinstance(data, dict) or "parameters" not in data:
+        raise ValueError(f"{path} is not an eldotool profile")
+    return data
+
+
+def current_start_from_params(params, rdm_start=None):
+    if "dmx_start_address" in params:
+        return params["dmx_start_address"][0]
+    return rdm_start
+
+
+def profile_value(profile, name):
+    entry = (profile.get("parameters") or {}).get(name)
+    if not entry:
+        return None
+    policy = entry.get("clone") or PROFILE_CLONE.get(name)
+    if policy == "both":
+        return (entry["lo"], entry["hi"])
+    if policy == "hi":
+        return entry["hi"]
+    return entry["lo"]
+
+
+def diff_against_profile(params, profile, new_start, current_start=None, rdm_start=None):
+    """Compare a live driver to a profile plus a planned start address.
+
+    Returns a list of dicts: {name, current, current_s, desired, desired_s}.
+    """
+    if current_start is None:
+        current_start = current_start_from_params(params, rdm_start)
+    diffs = []
+    if current_start != new_start:
+        diffs.append({
+            "name": "dmx_start_address",
+            "current": current_start,
+            "desired": new_start,
+            "current_s": str(current_start),
+            "desired_s": str(new_start),
+        })
+    for name, policy in PROFILE_CLONE.items():
+        entry = (profile.get("parameters") or {}).get(name)
+        if not entry or name not in params:
+            continue
+        lo, hi = params[name]
+        if policy == "both":
+            cur, des = (lo, hi), (entry["lo"], entry["hi"])
+            same = cur == des
+            cur_s = format_cloned_value(name, lo, hi)
+            des_s = format_cloned_value(name, entry["lo"], entry["hi"])
+        elif policy == "hi":
+            cur, des = hi, entry["hi"]
+            same = cur == des
+            cur_s = format_cloned_value(name, lo, hi)
+            des_s = format_cloned_value(name, lo, entry["hi"])
+        else:
+            cur, des = lo, entry["lo"]
+            same = cur == des
+            cur_s = format_cloned_value(name, lo, hi)
+            des_s = format_cloned_value(name, entry["lo"], hi)
+        if not same:
+            diffs.append({
+                "name": name,
+                "current": cur,
+                "desired": des,
+                "current_s": cur_s,
+                "desired_s": des_s,
+            })
+    return diffs
+
+
+def planned_register_writes(params, profile, new_start, mirrors=None):
+    """Return {addr: (lo, hi, reason)} for registers that need a write.
+
+    Uses the live driver's current bytes for any preserved/unknown field.
+    Start-address bytes are set to new_start, never taken from the profile.
+    """
+    mirrors = mirrors or {}
+    err = validate_start_address(new_start, profile.get("source_footprint"))
+    if err:
+        raise ValueError(err)
+
+    def current_pair(addr):
+        if addr in mirrors:
+            return list(mirrors[addr])
+        for name, paddr, _, _ in PARAM_MAP:
+            if paddr == addr and name in params:
+                return list(params[name])
+        return None
+
+    # Start from the live image of every register we might touch.
+    required = {0x0001, 0x0002}
+    addrs = set(required)
+    for name, policy in PROFILE_CLONE.items():
+        addr, _, _ = _param_meta(name)
+        if addr is not None:
+            addrs.add(addr)
+            required.add(addr)
+    for item in PROFILE_MIRRORS:
+        addrs.add(item["addr"])
+
+    desired = {}
+    missing = []
+    for addr in addrs:
+        cur = current_pair(addr)
+        if cur is None:
+            if addr in required:
+                missing.append(addr)
+            continue
+        desired[addr] = cur  # [lo, hi], mutated below
+
+    if missing:
+        raise ValueError(
+            "Failed to read register(s) "
+            + ", ".join(f"0x{a:04x}" for a in sorted(missing))
+        )
+
+    # Packed start address + cloned fail mode / resolution.
+    fail_lo = profile_value(profile, "fail_mode")
+    if fail_lo is None:
+        fail_lo = desired[0x0001][0]
+    res_hi = profile_value(profile, "network_resolution")
+    if res_hi is None:
+        res_hi = desired[0x0002][1]
+    desired[0x0001][0] = fail_lo
+    desired[0x0001][1] = new_start & 0xFF
+    desired[0x0002][0] = new_start & 0xFF
+    desired[0x0002][1] = res_hi
+
+    for name, policy in PROFILE_CLONE.items():
+        if name in ("fail_mode", "network_resolution"):
+            continue
+        entry = (profile.get("parameters") or {}).get(name)
+        addr, _, _ = _param_meta(name)
+        if not entry or addr not in desired:
+            continue
+        if policy in ("lo", "both"):
+            desired[addr][0] = entry["lo"]
+        if policy in ("hi", "both"):
+            desired[addr][1] = entry["hi"]
+
+    for item in PROFILE_MIRRORS:
+        addr = item["addr"]
+        if addr not in desired:
+            continue
+        val = profile_value(profile, item["param"])
+        if val is None:
+            continue
+        if item["byte"] == "lo":
+            desired[addr][0] = val
+        else:
+            desired[addr][1] = val
+
+    writes = {}
+    for addr, pair in desired.items():
+        cur = current_pair(addr)
+        if cur is None:
+            continue
+        if tuple(pair) != tuple(cur):
+            writes[addr] = (pair[0], pair[1])
+    return writes
+
+
+def print_profile_diff(diffs, profile_name=""):
+    title = "Diff vs profile"
+    if profile_name:
+        title += f" {profile_name!r}"
+    if not diffs:
+        _out(f"  {title}: no differences (including start address).", "ok")
+        return
+    _out(f"  {title}:", "label")
+    for item in diffs:
+        _out(
+            f"    {item['name']}: {item['current_s']} -> {item['desired_s']}",
+            "value",
+        )
+
+
+def mismatch_summary(diffs):
+    if not diffs:
+        return ""
+    parts = []
+    for item in diffs:
+        parts.append(f"{item['name']} {item['current_s']}->{item['desired_s']}")
+    return "; ".join(parts)
+
+
+def save_profile_from_driver(handle, spec, debug=False):
+    """Read the connected driver and write a JSON profile. Read-only."""
+    path, name_hint = resolve_profile_path(spec, for_save=True)
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+
+    uid = discover_driver(handle, debug=debug, fallback=False)
+    if uid is None:
+        _out("RDM discovery failed. Refusing to save a profile.", "error")
+        return 1, None
+    identity = read_identity(handle, uid, debug=debug)
+    params = {}
+    for name, addr, desc, val_map in PARAM_MAP:
+        val = d0_read(handle, addr, debug=debug)
+        if val is not None:
+            params[name] = val
+    mirrors = {}
+    for item in PROFILE_MIRRORS:
+        val = d0_read(handle, item["addr"], debug=debug)
+        if val is not None:
+            mirrors[item["addr"]] = val
+
+    # If overwriting, keep an existing display name only when saving by path.
+    name = name_hint
+    if looks_like_profile_path(spec) and os.path.exists(path):
+        try:
+            existing = load_profile(path)
+            if existing.get("name"):
+                name = existing["name"]
+        except (OSError, ValueError, json.JSONDecodeError):
+            pass
+    if not looks_like_profile_path(spec):
+        name = spec
+
+    profile = build_profile(params, uid=uid, identity=identity, name=name, mirrors=mirrors)
+    with open(path, "w") as f:
+        json.dump(profile, f, indent=2)
+        f.write("\n")
+
+    n = len(profile["parameters"])
+    x = len(profile["excluded"])
+    _out(f"Saved profile {profile['name']!r} to {path}", "ok")
+    _out(
+        f"  UID {format_uid(uid)}  start {profile.get('source_rdm_start')}  "
+        f"footprint {profile.get('source_footprint')}  "
+        f"{n} cloned parameters, {x} excluded.",
+        "dim",
+    )
+    for item in profile["excluded"]:
+        _out(f"  excluded {item['name']}: {item['reason']}", "dim")
+    _out(
+        "  Uncertain companion bytes are recorded as preserved-on-target, not cloned.",
+        "dim",
+    )
+    return 0, path
+
+
+def apply_profile_to_driver(handle, profile, new_start, debug=False, dry_run=False,
+                            uid=None, log=True):
+    """Write differing profile registers plus the new start address. Verify all."""
+    result = {
+        "ok": False,
+        "dry_run": dry_run,
+        "uid": uid,
+        "old_start": None,
+        "new_start": new_start,
+        "footprint": None,
+        "resolution": None,
+        "verify": "fail",
+        "error": None,
+        "log_path": None,
+        "diffs": [],
+        "writes": {},
+        "mismatches_after": [],
+        "rdm_start_after": None,
+        "profile_name": profile.get("name") or "",
+    }
+
+    if uid is None:
+        uid = discover_driver(handle, debug=debug, fallback=False)
+        result["uid"] = uid
+        if uid is None:
+            result["error"] = "RDM discovery failed. Refusing to write."
+            return result
+
+    identity = read_identity(handle, uid, debug=debug)
+    footprint, rdm_start = device_info_fields(identity)
+    result["footprint"] = footprint
+    result["rdm_start_before"] = rdm_start
+
+    params = {}
+    for name, addr, desc, val_map in PARAM_MAP:
+        val = d0_read(handle, addr, debug=debug)
+        if val is not None:
+            params[name] = val
+    mirrors = {}
+    for item in PROFILE_MIRRORS:
+        val = d0_read(handle, item["addr"], debug=debug)
+        if val is not None:
+            mirrors[item["addr"]] = val
+
+    current_start = current_start_from_params(params, rdm_start)
+    result["old_start"] = current_start
+    if "network_resolution" in params:
+        result["resolution"] = resolution_label(params["network_resolution"][1])
+    elif 0x0002 in mirrors:
+        result["resolution"] = resolution_label(mirrors[0x0002][1])
+
+    err = validate_start_address(new_start, footprint if footprint is not None
+                                 else profile.get("source_footprint"))
+    if err:
+        result["error"] = err
+        return result
+
+    try:
+        writes = planned_register_writes(params, profile, new_start, mirrors=mirrors)
+    except ValueError as exc:
+        result["error"] = str(exc)
+        return result
+
+    diffs = diff_against_profile(
+        params, profile, new_start, current_start=current_start, rdm_start=rdm_start,
+    )
+    result["diffs"] = diffs
+    result["writes"] = writes
+
+    def _log(verify, mismatches=""):
+        if log:
+            result["log_path"] = append_program_log(
+                uid, current_start, new_start, result["footprint"],
+                result["resolution"], verify,
+                profile=result["profile_name"],
+                mismatches=mismatches,
+            )
+
+    if dry_run:
+        result["ok"] = True
+        result["verify"] = "dry-run"
+        _log("dry-run", mismatch_summary(diffs))
+        return result
+
+    failed = []
+    for addr in sorted(writes):
+        lo, hi = writes[addr]
+        if not d0_write(handle, addr, lo, hi, debug=debug):
+            failed.append(addr)
+    if failed:
+        result["error"] = "Write ACK missing for " + ", ".join(
+            f"0x{a:04x}" for a in failed
+        )
+        result["verify"] = "fail"
+        _log("fail", result["error"])
+        return result
+
+    # Read back everything we care about.
+    params2 = {}
+    for name, addr, desc, val_map in PARAM_MAP:
+        val = d0_read(handle, addr, debug=debug)
+        if val is not None:
+            params2[name] = val
+    identity2 = read_identity(handle, uid, debug=debug)
+    footprint2, rdm_after = device_info_fields(identity2)
+    if footprint2 is not None:
+        result["footprint"] = footprint2
+    result["rdm_start_after"] = rdm_after
+    after = diff_against_profile(
+        params2, profile, new_start,
+        current_start=current_start_from_params(params2, rdm_after),
+        rdm_start=rdm_after,
+    )
+    # RDM lag is not a cloned-register failure if 0xD0 start matches.
+    stored = current_start_from_params(params2, None)
+    rdm_lag = False
+    leftover = []
+    for item in after:
+        if item["name"] == "dmx_start_address" and stored == new_start and rdm_after not in (None, new_start):
+            rdm_lag = True
+            continue
+        leftover.append(item)
+    result["mismatches_after"] = leftover
+
+    if leftover:
+        result["verify"] = "fail"
+        result["error"] = "Read-back did not match profile: " + mismatch_summary(leftover)
+        _log("fail", mismatch_summary(leftover))
+        return result
+
+    if rdm_lag or (stored == new_start and rdm_after not in (None, new_start)):
+        result["ok"] = True
+        result["verify"] = "pass (RDM pending power cycle)"
+    elif rdm_after is None and stored == new_start:
+        result["ok"] = True
+        result["verify"] = "pass (RDM not read; power cycle may be needed)"
+    else:
+        result["ok"] = True
+        result["verify"] = "pass"
+    _log(result["verify"], "")
+    return result
 
 
 # ─── Display ─────────────────────────────────────────────────────────
@@ -567,7 +1487,11 @@ def print_read_results(data):
             if name in params:
                 vlo, vhi = params[name]
                 decoded = f"0x{vlo:02x}"
-                if val_map and vlo in val_map:
+                if name == "network_resolution":
+                    decoded = f"{resolution_label(vhi)} (0x{vhi:02x})"
+                elif name == "dmx_start_address":
+                    decoded = str(vlo)
+                elif val_map and vlo in val_map:
                     decoded = f"{val_map[vlo]} (0x{vlo:02x})"
                 elif name.startswith("current_cs"):
                     raw = (vhi << 8) | vlo
@@ -671,8 +1595,12 @@ def interactive_menu(handle, debug=False):
                 if input(f"Write 0x{val:02x} to {name}? [y/N] ").lower() != 'y':
                     continue
 
-            success = write_param(handle, name, val, debug)
-            print_write_result(name, addr, val & 0xFF, (val >> 8) & 0xFF, success)
+            if name == "dmx_start_address":
+                result = write_start_address(handle, val, debug=debug)
+                print_start_address_result(result)
+            else:
+                success = write_param(handle, name, val, debug)
+                print_write_result(name, addr, val & 0xFF, (val >> 8) & 0xFF, success)
 
         elif choice == "3":
             data = read_all_params(handle, debug)
@@ -727,111 +1655,392 @@ def interactive_menu(handle, debug=False):
             break
 
 
-# ─── Main ───────────────────────────────────────────────────────────
-def main():
-    debug = '--debug' in sys.argv
-    read_only = '--read' in sys.argv
-    interactive = '--interactive' in sys.argv
+# ─── CLI helpers ────────────────────────────────────────────────────
+def _out(msg, style=None):
+    if console:
+        console.print(f"[{style}]{msg}[/{style}]" if style else msg)
+    else:
+        print(msg)
 
+
+def ask_line(message):
+    try:
+        if console and sys.stdin.isatty():
+            return Prompt.ask(message, default="").strip()
+        return input(message + " ").strip()
+    except EOFError:
+        return "q"
+
+
+def ask_yes_no(message):
+    try:
+        if console and sys.stdin.isatty():
+            return Confirm.ask(message, default=False)
+        reply = input(message + " [y/N] ").strip().lower()
+        return reply in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def print_start_address_result(result):
+    uid_s = format_uid(result.get("uid"))
+    fp = result.get("footprint")
+    old = result.get("old_start")
+    new = result.get("new_start")
+    last = (new + fp - 1) if (new is not None and fp) else None
+    range_s = f"{new}-{last}" if last is not None else str(new)
+    if result.get("error"):
+        _out(result["error"], "error")
+    tag = "DRY-RUN" if result.get("dry_run") else "WRITE"
+    _out(
+        f"{tag}  UID {uid_s or '?'}  {old} -> {new}  "
+        f"channels {range_s}  footprint {fp if fp is not None else '?'}  "
+        f"{result.get('resolution') or '?'}  verify={result.get('verify')}"
+    )
+    if result.get("rdm_start_after") is not None:
+        rdm = result["rdm_start_after"]
+        if rdm == new:
+            _out(f"RDM start address is {rdm}.", "ok")
+        else:
+            _out(
+                f"RDM start address is still {rdm}. "
+                "A power cycle may be needed before it matches the registers.",
+                "warn",
+            )
+    elif result.get("ok") and not result.get("dry_run"):
+        _out("RDM start address was not read back. A power cycle may be needed.", "warn")
+    if result.get("log_path"):
+        _out(f"Logged to {result['log_path']}", "dim")
+
+
+def batch_program(handle, start, count, dry_run=False, debug=False, profile=None):
+    err = validate_start_address(start)
+    if err:
+        _out(err, "error")
+        return 1
+    if type(count) is not int or count < 1:
+        _out("--count must be an integer >= 1", "error")
+        return 1
+
+    next_addr = start
+    seen = set()
+    programmed = 0
+    prefix = "DRY-RUN " if dry_run else ""
+    profile_name = (profile or {}).get("name") or ""
+    if profile:
+        _out(
+            f"{prefix}Batch: {count} driver(s) starting at {start}, "
+            f"cloning profile {profile_name!r}. "
+            "One powered driver on the programming cable at a time.",
+            "header",
+        )
+    else:
+        _out(
+            f"{prefix}Batch: {count} driver(s) starting at {start}. "
+            "One powered driver on the programming cable at a time.",
+            "header",
+        )
+
+    while programmed < count:
+        line = ask_line(
+            f"[{programmed + 1}/{count}] Connect cable to next driver and press Enter (q to quit)"
+        )
+        if line.lower() in ("q", "quit"):
+            _out(f"Stopped after {programmed} of {count}.", "warn")
+            break
+
+        uid = discover_driver(handle, debug=debug, fallback=False)
+        if uid is None:
+            _out(
+                "RDM discovery failed. Check the cable and that the driver is powered. Not writing.",
+                "error",
+            )
+            continue
+
+        uid_key = uid.hex()
+        identity = read_identity(handle, uid, debug=debug)
+        footprint, rdm_start = device_info_fields(identity)
+        used_default_fp = False
+        if footprint is None:
+            footprint = 4
+            used_default_fp = True
+
+        reg2 = d0_read(handle, 0x0002, debug=debug)
+        stored_start = reg2[0] if reg2 else rdm_start
+        res = resolution_label(reg2[1]) if reg2 else "?"
+
+        last = next_addr + footprint - 1
+        fp_note = " (default, not in DEVICE_INFO)" if used_default_fp else ""
+        rdm_note = ""
+        if rdm_start is not None and rdm_start != stored_start:
+            rdm_note = f" (RDM {rdm_start})"
+        _out(
+            f"  UID {format_uid(uid)}  current start {stored_start}{rdm_note}  "
+            f"footprint {footprint}{fp_note}  {res}",
+            "label",
+        )
+        _out(f"  Proposed start {next_addr}  (channels {next_addr}-{last})", "value")
+
+        if uid_key in seen:
+            _out(
+                "This UID was already programmed in this batch. "
+                "Move the cable to the next driver.",
+                "error",
+            )
+            continue
+
+        verr = validate_start_address(next_addr, footprint)
+        if verr:
+            _out(verr, "error")
+            return 1
+
+        if profile:
+            live_params = {}
+            for name, addr, desc, val_map in PARAM_MAP:
+                val = d0_read(handle, addr, debug=debug)
+                if val is not None:
+                    live_params[name] = val
+            diffs = diff_against_profile(
+                live_params, profile, next_addr,
+                current_start=stored_start, rdm_start=rdm_start,
+            )
+            print_profile_diff(diffs, profile_name)
+            n_writes = 0
+            try:
+                mirrors = {}
+                for item in PROFILE_MIRRORS:
+                    val = d0_read(handle, item["addr"], debug=debug)
+                    if val is not None:
+                        mirrors[item["addr"]] = val
+                n_writes = len(planned_register_writes(
+                    live_params, profile, next_addr, mirrors=mirrors,
+                ))
+            except ValueError as exc:
+                _out(str(exc), "error")
+                continue
+            action = "Dry-run" if dry_run else "Write"
+            prompt = (
+                f"{action} profile {profile_name!r} and start {next_addr}"
+                f" ({len(diffs)} diff(s), {n_writes} register write(s))?"
+            )
+            if not ask_yes_no(prompt):
+                _out("Skipped. Address not consumed.", "warn")
+                continue
+            result = apply_profile_to_driver(
+                handle, profile, next_addr, debug=debug, dry_run=dry_run,
+                uid=uid, log=True,
+            )
+            print_profile_diff(result.get("diffs") or diffs, profile_name)
+            if result.get("error"):
+                _out(result["error"], "error")
+            tag = "DRY-RUN" if dry_run else "WRITE"
+            _out(
+                f"{tag}  UID {format_uid(uid)}  {result.get('old_start')} -> {next_addr}  "
+                f"verify={result.get('verify')}",
+            )
+            if result.get("log_path"):
+                _out(f"Logged to {result['log_path']}", "dim")
+        else:
+            action = "Dry-run write" if dry_run else "Write"
+            if not ask_yes_no(f"{action} start address {next_addr}?"):
+                _out("Skipped. Address not consumed.", "warn")
+                continue
+            result = write_start_address(
+                handle, next_addr, debug=debug, dry_run=dry_run, uid=uid, log=True,
+            )
+            print_start_address_result(result)
+
+        if result["ok"]:
+            seen.add(uid_key)
+            programmed += 1
+            step = result["footprint"] if result["footprint"] else footprint
+            if profile and profile.get("source_footprint") and dry_run:
+                # After a real write, resolution (and footprint) follow the
+                # profile. In a dry-run, step the same way if it is known.
+                step = result["footprint"] or profile.get("source_footprint") or step
+            next_addr = next_addr + step
+        else:
+            _out("Verify failed. Address not consumed. Fix the issue or skip.", "error")
+
+    _out(f"{prefix}Finished {programmed} of {count}. Next address would be {next_addr}.", "ok")
+    return 0
+
+
+def parse_args(argv=None):
+    parser = argparse.ArgumentParser(
+        prog="eldotool2.py",
+        description=(
+            "Linux programmer for eldoLED POWERdrive drivers through the "
+            "TOOLbox pro USB dongle (VID 04d8 PID ff00)."
+        ),
+        epilog=(
+            "Writes and DMX change a live driver. Read first. Start-address "
+            "writes update 0x0002 lo and 0x0001 hi without clobbering "
+            "resolution or fail mode. Program log: ~/eldotool-reads/program_log.csv"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument(
+        "--read", action="store_true",
+        help="Read identity and extended registers (default if no other action)",
+    )
+    parser.add_argument(
+        "--write", nargs=2, metavar=("PARAM", "VALUE"),
+        help="Write one parameter, e.g. dmx_start_address 37",
+    )
+    parser.add_argument(
+        "--dmx", metavar="LEVELS",
+        help="Stream DMX levels, e.g. 1=128,2=64",
+    )
+    parser.add_argument(
+        "--seconds", type=float, default=3.0,
+        help="Seconds to stream DMX (default: 3)",
+    )
+    parser.add_argument("--interactive", action="store_true", help="Interactive menu")
+    parser.add_argument(
+        "--batch", action="store_true",
+        help="Program start addresses on one driver after another",
+    )
+    parser.add_argument(
+        "--start", type=int, metavar="ADDR",
+        help="First DMX start address for --batch",
+    )
+    parser.add_argument(
+        "--count", type=int, metavar="N",
+        help="Number of drivers to program in --batch",
+    )
+    parser.add_argument(
+        "--dry-run", action="store_true",
+        help="Do everything except write (use with --batch or --write)",
+    )
+    parser.add_argument(
+        "--save-profile", metavar="NAME_OR_FILE",
+        help="Read the connected driver into a JSON profile (name like 'Sunco 4in' or a path)",
+    )
+    parser.add_argument(
+        "--profile", metavar="NAME_OR_FILE",
+        help="Clone this saved profile during --batch (name or path)",
+    )
+    parser.add_argument("--debug", action="store_true", help="Verbose USB packet logging")
+    args = parser.parse_args(argv)
+    if args.batch and (args.start is None or args.count is None):
+        parser.error("--batch requires --start and --count")
+    if args.dry_run and not (args.batch or args.write):
+        parser.error("--dry-run requires --batch or --write")
+    if (args.start is not None or args.count is not None) and not args.batch:
+        parser.error("--start and --count are only valid with --batch")
+    if args.profile and not args.batch:
+        parser.error("--profile is only valid with --batch")
+    if args.save_profile and (args.batch or args.write or args.dmx or args.interactive):
+        parser.error("--save-profile cannot be combined with --batch, --write, --dmx, or --interactive")
+    return args
+
+
+def open_toolbox():
+    """Open and claim the dongle. Returns (ctx, handle) or (None, None)."""
     ctx = ctypes.c_void_p()
     rc = libusb.libusb_init(ctypes.byref(ctx))
     if rc != 0:
-        print("libusb_init failed")
-        return 1
+        _out("libusb_init failed", "error")
+        return None, None
 
-    if console:
-        console.print("[header]Opening TOOLbox pro (VID 04d8 PID ff00)...[/header]")
-    else:
-        print(f"Opening TOOLbox pro (VID {VID:04x} PID {PID:04x})...")
-
+    _out("Opening TOOLbox pro (VID 04d8 PID ff00)...", "header")
     handle = libusb.libusb_open_device_with_vid_pid(ctx, VID, PID)
     if not handle:
-        if console:
-            console.print("[error]TOOLbox not found. Is it plugged in?[/error]")
-        else:
-            print("TOOLbox not found.")
+        _out("TOOLbox not found. Is it plugged in?", "error")
         libusb.libusb_exit(ctx)
-        return 1
+        return None, None
 
     rc = libusb.libusb_claim_interface(handle, 0)
     if rc != 0:
-        if console:
-            console.print("[error]Cannot claim USB interface. Close FluxTool/Wine first.[/error]")
-        else:
-            print("claim_interface failed — close FluxTool/Wine first.")
+        _out("Cannot claim USB interface. Close FluxTool/Wine first.", "error")
         libusb.libusb_close(handle)
         libusb.libusb_exit(ctx)
+        return None, None
+
+    _out("TOOLbox connected.", "ok")
+    return ctx, handle
+
+
+def close_toolbox(ctx, handle):
+    if handle:
+        libusb.libusb_release_interface(handle, 0)
+        libusb.libusb_close(handle)
+    if ctx:
+        libusb.libusb_exit(ctx)
+
+
+# ─── Main ───────────────────────────────────────────────────────────
+def main(argv=None):
+    args = parse_args(argv)
+
+    ctx, handle = open_toolbox()
+    if not handle:
         return 1
 
-    if console:
-        console.print("[ok]TOOLbox connected.[/ok]\n")
-    else:
-        print("TOOLbox connected.\n")
-
+    debug = args.debug
+    rc = 0
     try:
-        if interactive:
+        if args.interactive:
             interactive_menu(handle, debug)
-        elif read_only or (len(sys.argv) == 1):
-            data = read_all_params(handle, debug)
-            print_read_results(data)
-        elif '--write' in sys.argv:
-            # --write PARAM VALUE
-            idx = sys.argv.index('--write')
-            if idx + 2 >= len(sys.argv):
-                print("Usage: eldotool2.py --write PARAM VALUE")
-                return 1
-            param_name = sys.argv[idx + 1]
-            val_str = sys.argv[idx + 2]
+        elif args.save_profile:
+            rc, _path = save_profile_from_driver(handle, args.save_profile, debug=debug)
+        elif args.batch:
+            profile = None
+            if args.profile:
+                try:
+                    ppath, _hint = resolve_profile_path(args.profile)
+                    profile = load_profile(ppath)
+                except (OSError, ValueError, json.JSONDecodeError) as exc:
+                    _out(str(exc), "error")
+                    rc = 1
+                    profile = False
+            if profile is not False:
+                rc = batch_program(
+                    handle, args.start, args.count, dry_run=args.dry_run,
+                    debug=debug, profile=profile,
+                )
+        elif args.write:
+            param_name, val_str = args.write
             val = int(val_str, 0)
-            # Find param
-            found = False
-            for name, addr, desc, val_map in PARAM_MAP:
-                if name == param_name:
-                    found = True
-                    success = write_param(handle, name, val, debug)
-                    print_write_result(name, addr, val & 0xFF, (val >> 8) & 0xFF, success)
-                    break
+            found = any(name == param_name for name, *_ in PARAM_MAP)
             if not found:
-                if console:
-                    console.print(f"[error]Unknown parameter: {param_name}[/error]")
-                else:
-                    print(f"Unknown parameter: {param_name}")
-                return 1
-        elif '--dmx' in sys.argv:
-            idx = sys.argv.index('--dmx')
-            if idx + 1 >= len(sys.argv):
-                print("Usage: eldotool2.py --dmx 1=128,2=64 [--seconds 4]")
-                return 1
-            levels = parse_dmx_levels(sys.argv[idx + 1])
-            seconds = 3.0
-            if '--seconds' in sys.argv:
-                seconds = float(sys.argv[sys.argv.index('--seconds') + 1])
-            if console:
-                console.print(f"[warn]Streaming DMX {levels} for {seconds:.1f}s.[/warn]")
-                console.print("[dim]Levels hold only while this runs. Then the driver uses its fail mode.[/dim]")
+                _out(f"Unknown parameter: {param_name}", "error")
+                rc = 1
+            elif param_name == "dmx_start_address":
+                result = write_start_address(
+                    handle, val, debug=debug, dry_run=args.dry_run,
+                )
+                print_start_address_result(result)
+                rc = 0 if result["ok"] else 1
+            elif args.dry_run:
+                _out("--dry-run is only implemented for dmx_start_address and --batch.", "error")
+                rc = 1
             else:
-                print(f"Streaming DMX {levels} for {seconds:.1f}s.")
+                addr = next(a for n, a, *_ in PARAM_MAP if n == param_name)
+                success = write_param(handle, param_name, val, debug)
+                print_write_result(param_name, addr, val & 0xFF, (val >> 8) & 0xFF, success)
+                rc = 0 if success else 1
+        elif args.dmx is not None:
+            levels = parse_dmx_levels(args.dmx)
+            seconds = args.seconds
+            _out(f"Streaming DMX {levels} for {seconds:.1f}s.", "warn")
+            _out("Levels hold only while this runs. Then the driver uses its fail mode.", "dim")
             sent, echo, _frame = send_dmx_levels(handle, levels, seconds=seconds, debug=debug)
             echo_b = echo[0] if echo else None
             ok = echo_b == 0x93
-            if console:
-                status = "[ok]dongle accepted the frame[/ok]" if ok else "[error]unexpected USB echo[/error]"
-                console.print(f"  {sent} frames, first echo {echo_b}  {status}")
+            if ok:
+                _out(f"{sent} frames, first echo {echo_b}  dongle accepted the frame", "ok")
             else:
-                print(f"  {sent} frames, first echo {echo_b}")
-            if not ok:
-                return 1
+                _out(f"{sent} frames, first echo {echo_b}  unexpected USB echo", "error")
+                rc = 1
         else:
             data = read_all_params(handle, debug)
             print_read_results(data)
     finally:
-        libusb.libusb_release_interface(handle, 0)
-        libusb.libusb_close(handle)
-        libusb.libusb_exit(ctx)
-        if console:
-            console.print("\n[dim]Done.[/dim]")
-        else:
-            print("\nDone.")
+        close_toolbox(ctx, handle)
+        _out("Done.", "dim")
+    return rc
 
 
 if __name__ == "__main__":

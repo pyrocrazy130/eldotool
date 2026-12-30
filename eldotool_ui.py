@@ -217,14 +217,27 @@ class UsbWorker(threading.Thread):
         was_seq = self.seq
         self.hold = False
         self.seq = False
-        ok = et.write_param(self.handle, name, value)
-        self.emit("write", (name, value, ok))
+        msg = None
+        if name == "dmx_start_address":
+            result = et.write_start_address(self.handle, value)
+            ok = result["ok"]
+            msg = result.get("error") or f"Start address {value}: {result.get('verify')}"
+            rdm = result.get("rdm_start_after")
+            if ok and rdm is not None and rdm != value:
+                msg = (
+                    f"Start address {value} stored; RDM still {rdm}. "
+                    "Power cycle may be needed."
+                )
+            self.emit("write", (name, value, ok, msg))
+        else:
+            ok = et.write_param(self.handle, name, value)
+            self.emit("write", (name, value, ok))
         if ok:
             self.hold = was_hold
             self.seq = was_seq
             self._read()
             return
-        self._emit_status(f"No ACK writing {name}", ok=False)
+        self._emit_status(msg or f"No ACK writing {name}", ok=False)
         if was_seq and self.handle:
             self.seq = True
             self.emit("seq", True)
@@ -487,8 +500,8 @@ class MainWindow(Adw.ApplicationWindow):
         elif kind == "read":
             self._show_read(payload)
         elif kind == "write":
-            name, value, ok = payload
-            msg = f"Wrote {name}" if ok else f"No ACK for {name}"
+            name, value, ok, *rest = payload
+            msg = rest[0] if rest else (f"Wrote {name}" if ok else f"No ACK for {name}")
             self.toast.add_toast(Adw.Toast.new(msg))
         return False
 
